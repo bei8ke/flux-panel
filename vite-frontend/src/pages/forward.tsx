@@ -103,6 +103,10 @@ interface DiagnosisResult {
     message?: string;
     averageTime?: number;
     packetLoss?: number;
+    fromChainType?: number; // 1: 入口, 2: 链, 3: 出口
+    fromInx?: number;
+    toChainType?: number;
+    toInx?: number;
   }>;
 }
 
@@ -139,14 +143,23 @@ export default function ForwardPage() {
   }, []);
   
   // 显示模式状态 - 从localStorage读取，默认为平铺显示
-  const [viewMode, setViewMode] = useState<'grouped' | 'direct'>(() => {
+  // 新增 'list' 列表模式：与原有 grouped/direct 并存，不改动原有两种模式
+  const [viewMode, setViewMode] = useState<'grouped' | 'direct' | 'list'>(() => {
     try {
       const savedMode = localStorage.getItem('forward-view-mode');
-      return (savedMode as 'grouped' | 'direct') || 'direct';
+      if (savedMode === 'grouped' || savedMode === 'direct' || savedMode === 'list') {
+        return savedMode;
+      }
+      return 'direct';
     } catch {
       return 'direct';
     }
   });
+
+  // 批量选中状态（新增）：只存 id 集合，不改动原有转发数据结构
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [batchDeleteModalOpen, setBatchDeleteModalOpen] = useState(false);
+  const [batchDeleteLoading, setBatchDeleteLoading] = useState(false);
   
   // 拖拽排序相关状态
   const [forwardOrder, setForwardOrder] = useState<number[]>([]);
@@ -196,7 +209,6 @@ export default function ForwardPage() {
   
   // 表单验证错误
   const [errors, setErrors] = useState<{[key: string]: string}>({});
-  const [selectedTunnel, setSelectedTunnel] = useState<Tunnel | null>(null);
 
   useEffect(() => {
     loadData();
@@ -204,7 +216,8 @@ export default function ForwardPage() {
 
   // 切换显示模式并保存到localStorage
   const handleViewModeChange = () => {
-    const newMode = viewMode === 'grouped' ? 'direct' : 'grouped';
+    // 新增列表模式后按 grouped -> direct -> list -> grouped 循环，原有切换顺序不变
+    const newMode = viewMode === 'grouped' ? 'direct' : viewMode === 'direct' ? 'list' : 'grouped';
     setViewMode(newMode);
     try {
       localStorage.setItem('forward-view-mode', newMode);
@@ -277,6 +290,8 @@ export default function ForwardPage() {
           serviceRunning: forward.status === 1
         })) || [];
         setForwards(forwardsData);
+        // 刷新后剔除已不存在的选中项，避免选中残留
+        setSelectedIds(prev => new Set([...prev].filter(id => forwardsData.some((f: Forward) => f.id === id))));
         
         // 初始化拖拽排序顺序
         if (viewMode === 'direct') {
@@ -403,6 +418,14 @@ export default function ForwardPage() {
       newErrors.tunnelId = '请选择关联隧道';
     }
     
+    // 验证入口端口（可选，如果填写则验证）
+    if (form.inPort !== null && form.inPort !== undefined) {
+      const port = Number(form.inPort);
+      if (isNaN(port) || port < 1 || port > 65535) {
+        newErrors.inPort = '端口必须在 1-65535 之间';
+      }
+    }
+    
     if (!form.remoteAddr.trim()) {
       newErrors.remoteAddr = '请输入远程地址';
     } else {
@@ -421,16 +444,6 @@ export default function ForwardPage() {
       }
     }
     
-    if (form.inPort !== null && (form.inPort < 1 || form.inPort > 65535)) {
-      newErrors.inPort = '端口号必须在1-65535之间';
-    }
-    
-    if (selectedTunnel && selectedTunnel.inNodePortSta && selectedTunnel.inNodePortEnd && form.inPort) {
-      if (form.inPort < selectedTunnel.inNodePortSta || form.inPort > selectedTunnel.inNodePortEnd) {
-        newErrors.inPort = `端口号必须在${selectedTunnel.inNodePortSta}-${selectedTunnel.inNodePortEnd}范围内`;
-      }
-    }
-    
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -446,7 +459,6 @@ export default function ForwardPage() {
       interfaceName: '',
       strategy: 'fifo'
     });
-    setSelectedTunnel(null);
     setErrors({});
     setModalOpen(true);
   };
@@ -464,8 +476,6 @@ export default function ForwardPage() {
       interfaceName: forward.interfaceName || '',
       strategy: forward.strategy || 'fifo'
     });
-    const tunnel = tunnels.find(t => t.id === forward.tunnelId);
-    setSelectedTunnel(tunnel || null);
     setErrors({});
     setModalOpen(true);
   };
@@ -509,10 +519,71 @@ export default function ForwardPage() {
     }
   };
 
+  // ===== 新增：批量选中 / 批量删除（前端循环调用现有单删接口，不动后端） =====
+  // 当前可见的转发：列表/平铺模式用 getSortedForwards()，分组模式用全部（管理员视角）
+  const getVisibleForwards = (): Forward[] => {
+    return viewMode === 'grouped' ? forwards : getSortedForwards();
+  };
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    const visible = getVisibleForwards();
+    const visibleIds = visible.map(f => f.id);
+    const allSelected = visibleIds.length > 0 && visibleIds.every(id => selectedIds.has(id));
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (allSelected) {
+        visibleIds.forEach(id => next.delete(id));
+      } else {
+        visibleIds.forEach(id => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  // 批量删除：逐条调现有 deleteForward，失败的保留选中、不自动强制删除，
+  // 用户可再用单条删除里的“强制删除”逐条处理，避免误删节点端未清理的转发
+  const confirmBatchDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setBatchDeleteLoading(true);
+    const failedIds: number[] = [];
+    let okCount = 0;
+    try {
+      for (const id of ids) {
+        try {
+          const res = await deleteForward(id);
+          if (res.code === 0) okCount++;
+          else failedIds.push(id);
+        } catch (error) {
+          console.error('批量删除失败:', id, error);
+          failedIds.push(id);
+        }
+      }
+    } finally {
+      setBatchDeleteLoading(false);
+      setBatchDeleteModalOpen(false);
+    }
+    if (okCount > 0) {
+      toast.success(`已删除 ${okCount} 条转发`);
+      setSelectedIds(new Set(failedIds));
+      await loadData(false);
+    }
+    if (failedIds.length > 0) {
+      toast.error(`${failedIds.length} 条删除失败，已保留选中，可单条重试或强制删除`);
+    }
+  };
+
   // 处理隧道选择变化
   const handleTunnelChange = (tunnelId: string) => {
-    const tunnel = tunnels.find(t => t.id === parseInt(tunnelId));
-    setSelectedTunnel(tunnel || null);
     setForm(prev => ({ ...prev, tunnelId: parseInt(tunnelId) }));
   };
 
@@ -540,7 +611,6 @@ export default function ForwardPage() {
           tunnelId: form.tunnelId,
           inPort: form.inPort,
           remoteAddr: processedRemoteAddr,
-          interfaceName: form.interfaceName,
           strategy: addressCount > 1 ? form.strategy : 'fifo'
         };
         res = await updateForward(updateData);
@@ -551,7 +621,6 @@ export default function ForwardPage() {
           tunnelId: form.tunnelId,
           inPort: form.inPort,
           remoteAddr: processedRemoteAddr,
-          interfaceName: form.interfaceName,
           strategy: addressCount > 1 ? form.strategy : 'fifo'
         };
         res = await createForward(createData);
@@ -694,13 +763,28 @@ export default function ForwardPage() {
 
   // 格式化入口地址
   const formatInAddress = (ipString: string, port: number): string => {
-    if (!ipString || !port) return '';
+    if (!ipString) return '';
     
-    const ips = ipString.split(',').map(ip => ip.trim()).filter(ip => ip);
-    if (ips.length === 0) return '';
+    const items = ipString.split(',').map(item => item.trim()).filter(item => item);
+    if (items.length === 0) return '';
     
-    if (ips.length === 1) {
-      const ip = ips[0];
+    // 检查第一项是否已经包含端口（格式：IP:端口）
+    const firstItem = items[0];
+    const hasPort = /:\d+$/.test(firstItem);
+    
+    if (hasPort) {
+      // inIp 已经包含完整的 IP:Port 组合
+      if (items.length === 1) {
+        return items[0];
+      }
+      return `${items[0]} (+${items.length - 1}个)`;
+    }
+    
+    // inIp 只包含IP，需要添加端口（兼容旧数据）
+    if (!port) return '';
+    
+    if (items.length === 1) {
+      const ip = items[0];
       if (ip.includes(':') && !ip.startsWith('[')) {
         return `[${ip}]:${port}`;
       } else {
@@ -708,7 +792,7 @@ export default function ForwardPage() {
       }
     }
     
-    const firstIp = ips[0];
+    const firstIp = items[0];
     let formattedFirstIp;
     if (firstIp.includes(':') && !firstIp.startsWith('[')) {
       formattedFirstIp = `[${firstIp}]`;
@@ -716,7 +800,7 @@ export default function ForwardPage() {
       formattedFirstIp = firstIp;
     }
     
-    return `${formattedFirstIp}:${port} (+${ips.length - 1})`;
+    return `${formattedFirstIp}:${port} (+${items.length - 1}个)`;
   };
 
   // 格式化远程地址
@@ -744,18 +828,27 @@ export default function ForwardPage() {
     let addresses: string[];
     if (port !== null) {
       // 入口地址处理
-      const ips = addressString.split(',').map(ip => ip.trim()).filter(ip => ip);
-      if (ips.length <= 1) {
+      const items = addressString.split(',').map(item => item.trim()).filter(item => item);
+      if (items.length <= 1) {
         copyToClipboard(formatInAddress(addressString, port), title);
         return;
       }
-      addresses = ips.map(ip => {
-        if (ip.includes(':') && !ip.startsWith('[')) {
-          return `[${ip}]:${port}`;
-        } else {
-          return `${ip}:${port}`;
-        }
-      });
+      
+      // 检查是否已经包含端口
+      const hasPort = /:\d+$/.test(items[0]);
+      if (hasPort) {
+        // 已经包含完整的 IP:Port 组合，直接使用
+        addresses = items;
+      } else {
+        // 只包含IP，需要添加端口
+        addresses = items.map(ip => {
+          if (ip.includes(':') && !ip.startsWith('[')) {
+            return `[${ip}]:${port}`;
+          } else {
+            return `${ip}:${port}`;
+          }
+        });
+      }
     } else {
       // 远程地址处理
       addresses = addressString.split(',').map(addr => addr.trim()).filter(addr => addr);
@@ -1181,6 +1274,15 @@ export default function ForwardPage() {
       <Card key={forward.id} className="group shadow-sm border border-divider hover:shadow-md transition-shadow duration-200">
         <CardHeader className="pb-2">
           <div className="flex justify-between items-start w-full">
+            {/* 新增：卡片模式下的批量选中复选框，不影响原有拖拽/开关操作 */}
+            <input
+              type="checkbox"
+              aria-label={`选中 ${forward.name}`}
+              checked={selectedIds.has(forward.id)}
+              onChange={() => toggleSelect(forward.id)}
+              onClick={(e) => e.stopPropagation()}
+              className="mt-0.5 mr-2 h-4 w-4 shrink-0 cursor-pointer accent-blue-600"
+            />
             <div className="flex-1 min-w-0">
               <h3 className="font-semibold text-foreground truncate text-sm">{forward.name}</h3>
               <p className="text-xs text-default-500 truncate">{forward.tunnelName}</p>
@@ -1336,6 +1438,63 @@ export default function ForwardPage() {
     );
   };
 
+  // ===== 新增：列表模式的一行渲染（复用卡片里的字段/格式化/操作，不改卡片逻辑） =====
+  const renderForwardListRow = (forward: Forward) => {
+    const statusDisplay = getStatusDisplay(forward.status);
+    const strategyDisplay = getStrategyDisplay(forward.strategy);
+    return (
+      <div key={forward.id} className="flex items-center gap-3 px-3 py-2.5 border-b border-divider last:border-b-0 hover:bg-default-50 dark:hover:bg-default-100/50 transition-colors">
+        <input
+          type="checkbox"
+          aria-label={`选中 ${forward.name}`}
+          checked={selectedIds.has(forward.id)}
+          onChange={() => toggleSelect(forward.id)}
+          className="h-4 w-4 shrink-0 cursor-pointer accent-blue-600"
+        />
+        <div className="w-44 shrink-0 min-w-0">
+          <div className="font-medium text-sm text-foreground truncate" title={forward.name}>{forward.name}</div>
+          <div className="text-xs text-default-500 truncate" title={forward.tunnelName}>{forward.tunnelName}</div>
+        </div>
+        <div className="flex-1 min-w-0">
+          <div
+            className="cursor-pointer text-xs font-mono text-foreground truncate"
+            onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口端口')}
+            title={formatInAddress(forward.inIp, forward.inPort)}
+          >
+            入口：{formatInAddress(forward.inIp, forward.inPort)}
+          </div>
+          <div
+            className="cursor-pointer text-xs font-mono text-default-500 truncate"
+            onClick={() => showAddressModal(forward.remoteAddr, null, '目标地址')}
+            title={formatRemoteAddress(forward.remoteAddr)}
+          >
+            目标：{formatRemoteAddress(forward.remoteAddr)}
+          </div>
+        </div>
+        <div className="hidden md:flex items-center gap-1.5 shrink-0">
+          <Chip color={strategyDisplay.color as any} variant="flat" size="sm" className="text-xs">{strategyDisplay.text}</Chip>
+          <Chip color={statusDisplay.color as any} variant="flat" size="sm" className="text-xs">{statusDisplay.text}</Chip>
+        </div>
+        <div className="hidden lg:block w-28 shrink-0 text-xs text-default-500 text-right">
+          ↑{formatFlow(forward.inFlow || 0)} ↓{formatFlow(forward.outFlow || 0)}
+        </div>
+        <Switch
+          size="sm"
+          isSelected={forward.serviceRunning}
+          onValueChange={() => handleServiceToggle(forward)}
+          isDisabled={forward.status !== 1 && forward.status !== 0}
+          className="shrink-0"
+        />
+        <div className="flex items-center gap-1 shrink-0">
+          <Button size="sm" variant="flat" color="primary" onPress={() => handleEdit(forward)}>编辑</Button>
+          <Button size="sm" variant="flat" color="warning" onPress={() => handleDiagnose(forward)}>诊断</Button>
+          <Button size="sm" variant="flat" color="danger" onPress={() => handleDelete(forward)}>删除</Button>
+        </div>
+      </div>
+    );
+  };
+
+
   if (loading) {
     return (
       
@@ -1367,15 +1526,19 @@ export default function ForwardPage() {
               onPress={handleViewModeChange}
               isIconOnly
               className="text-sm"
-              title={viewMode === 'grouped' ? '切换到直接显示' : '切换到分类显示'}
+              title={viewMode === 'grouped' ? '切换到直接显示' : viewMode === 'direct' ? '切换到列表显示' : '切换到分类显示'}
             >
               {viewMode === 'grouped' ? (
                 <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
                   <path fillRule="evenodd" d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2zM3 16a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2z" clipRule="evenodd" />
                 </svg>
-              ) : (
+              ) : viewMode === 'direct' ? (
                 <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
                   <path d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zM14 9a1 1 0 00-1 1v6a1 1 0 001 1h2a1 1 0 001-1v-6a1 1 0 00-1-1h-2z" />
+                </svg>
+              ) : (
+                <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                  <path fillRule="evenodd" d="M3 5a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM3 10a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM3 15a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1z" clipRule="evenodd" />
                 </svg>
               )}
             </Button>
@@ -1416,6 +1579,19 @@ export default function ForwardPage() {
           </div>
         </div>
 
+
+        {/* 新增：批量操作条，有选中时才显示，不影响原有头部按钮 */}
+        {selectedIds.size > 0 && (
+          <div className="flex items-center gap-3 mb-4 px-3 py-2 bg-danger-50 dark:bg-danger-100/10 border border-danger-200 dark:border-danger-300/20 rounded-lg">
+            <span className="text-sm">已选 {selectedIds.size} 条</span>
+            <Button size="sm" variant="flat" color="danger" onPress={() => setBatchDeleteModalOpen(true)}>
+              批量删除
+            </Button>
+            <Button size="sm" variant="light" onPress={() => setSelectedIds(new Set())}>
+              取消选择
+            </Button>
+          </div>
+        )}
 
         {/* 根据显示模式渲染不同内容 */}
         {viewMode === 'grouped' ? (
@@ -1485,6 +1661,48 @@ export default function ForwardPage() {
             </div>
           ) : (
             /* 空状态 */
+            <Card className="shadow-sm border border-gray-200 dark:border-gray-700">
+              <CardBody className="text-center py-16">
+                <div className="flex flex-col items-center gap-4">
+                  <div className="w-16 h-16 bg-default-100 rounded-full flex items-center justify-center">
+                    <svg className="w-8 h-8 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+                    </svg>
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-semibold text-foreground">暂无转发配置</h3>
+                    <p className="text-default-500 text-sm mt-1">还没有创建任何转发配置，点击上方按钮开始创建</p>
+                  </div>
+                </div>
+              </CardBody>
+            </Card>
+          )
+        ) : viewMode === 'list' ? (
+          /* 新增：列表模式（一行一条），与卡片模式并存；不参与拖拽排序 */
+          getSortedForwards().length > 0 ? (
+            <Card className="shadow-sm border border-divider w-full overflow-hidden">
+              <div className="overflow-x-auto">
+                <div className="min-w-[900px]">
+                  <div className="flex items-center gap-3 px-3 py-2 bg-default-50 dark:bg-default-100/50 border-b border-divider text-xs font-medium text-default-500">
+                    <input
+                      type="checkbox"
+                      aria-label="全选当前可见转发"
+                      checked={getVisibleForwards().length > 0 && getVisibleForwards().every(f => selectedIds.has(f.id))}
+                      onChange={toggleSelectAllVisible}
+                      className="h-4 w-4 shrink-0 cursor-pointer accent-blue-600"
+                    />
+                    <div className="w-44 shrink-0">名称 / 隧道</div>
+                    <div className="flex-1 min-w-0">入口 / 目标</div>
+                    <div className="hidden md:block w-36 shrink-0">策略 / 状态</div>
+                    <div className="hidden lg:block w-28 shrink-0 text-right">流量</div>
+                    <div className="w-10 shrink-0">开关</div>
+                    <div className="w-[168px] shrink-0 text-right">操作</div>
+                  </div>
+                  {getSortedForwards().map((forward) => renderForwardListRow(forward))}
+                </div>
+              </div>
+            </Card>
+          ) : (
             <Card className="shadow-sm border border-gray-200 dark:border-gray-700">
               <CardBody className="text-center py-16">
                 <div className="flex flex-col items-center gap-4">
@@ -1588,6 +1806,8 @@ export default function ForwardPage() {
                       isInvalid={!!errors.tunnelId}
                       errorMessage={errors.tunnelId}
                       variant="bordered"
+                      isDisabled={isEdit}
+                      description={isEdit ? "编辑时无法修改关联隧道" : undefined}
                     >
                       {tunnels.map((tunnel) => (
                         <SelectItem key={tunnel.id} >
@@ -1595,24 +1815,23 @@ export default function ForwardPage() {
                         </SelectItem>
                       ))}
                     </Select>
-                    
+
                     <Input
                       label="入口端口"
-                      placeholder="留空自动分配"
+                      placeholder="留空则自动分配可用端口"
                       type="number"
-                      value={form.inPort?.toString() || ''}
-                      onChange={(e) => setForm(prev => ({ 
-                        ...prev, 
-                        inPort: e.target.value ? parseInt(e.target.value) : null 
-                      }))}
+                      value={form.inPort !== null ? form.inPort.toString() : ''}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setForm(prev => ({ 
+                          ...prev, 
+                          inPort: value ? parseInt(value) : null
+                        }));
+                      }}
                       isInvalid={!!errors.inPort}
                       errorMessage={errors.inPort}
                       variant="bordered"
-                      description={
-                        selectedTunnel && selectedTunnel.inNodePortSta && selectedTunnel.inNodePortEnd
-                          ? `允许范围: ${selectedTunnel.inNodePortSta}-${selectedTunnel.inNodePortEnd}`
-                          : '留空将自动分配可用端口'
-                      }
+                      description="指定入口端口，留空则从节点可用端口中自动分配"
                     />
                     
                     <Textarea
@@ -1626,17 +1845,6 @@ export default function ForwardPage() {
                       description="格式: IP:端口 或 域名:端口，支持多个地址（每行一个）"
                       minRows={3}
                       maxRows={6}
-                    />
-                    
-                    <Input
-                      label="出口网卡名或IP"
-                      placeholder="请输入出口网卡名或IP"
-                      value={form.interfaceName}
-                      onChange={(e) => setForm(prev => ({ ...prev, interfaceName: e.target.value }))}
-                      isInvalid={!!errors.interfaceName}
-                      errorMessage={errors.interfaceName}
-                      variant="bordered"
-                      description="用于多IP服务器指定使用那个IP请求远程地址，不懂的默认为空就行"
                     />
                     
                     {getAddressCount(form.remoteAddr) > 1 && (
@@ -1709,6 +1917,47 @@ export default function ForwardPage() {
                     isLoading={deleteLoading}
                   >
                     确认删除
+                  </Button>
+                </ModalFooter>
+              </>
+            )}
+          </ModalContent>
+        </Modal>
+
+
+        {/* 新增：批量删除确认模态框 */}
+        <Modal
+          isOpen={batchDeleteModalOpen}
+          onOpenChange={setBatchDeleteModalOpen}
+          size="2xl"
+          scrollBehavior="outside"
+          backdrop="blur"
+          placement="center"
+        >
+          <ModalContent>
+            {(onClose) => (
+              <>
+                <ModalHeader className="flex flex-col gap-1">
+                  <h2 className="text-lg font-bold text-danger">确认批量删除</h2>
+                </ModalHeader>
+                <ModalBody>
+                  <p className="text-default-600">
+                    确定要删除已选的 <span className="font-semibold text-foreground">{selectedIds.size} 条</span> 转发吗？
+                  </p>
+                  <p className="text-small text-default-500 mt-2">
+                    此操作无法撤销，逐条调用现有删除接口；如某条常规删除失败会保留选中，不会自动强制删除。
+                  </p>
+                </ModalBody>
+                <ModalFooter>
+                  <Button variant="light" onPress={onClose}>
+                    取消
+                  </Button>
+                  <Button
+                    color="danger"
+                    onPress={confirmBatchDelete}
+                    isLoading={batchDeleteLoading}
+                  >
+                    确认删除 {selectedIds.size} 条
                   </Button>
                 </ModalFooter>
               </>
@@ -2017,16 +2266,21 @@ export default function ForwardPage() {
         <Modal 
           isOpen={diagnosisModalOpen}
           onOpenChange={setDiagnosisModalOpen}
-          
-          size="2xl"
-        scrollBehavior="outside"
-        backdrop="blur"
-        placement="center"
+          size="4xl"
+          scrollBehavior="inside"
+          backdrop="blur"
+          placement="center"
+          classNames={{
+            base: "rounded-2xl",
+            header: "rounded-t-2xl",
+            body: "rounded-none",
+            footer: "rounded-b-2xl"
+          }}
         >
           <ModalContent>
             {(onClose) => (
               <>
-                <ModalHeader className="flex flex-col gap-1">
+                <ModalHeader className="flex flex-col gap-1 bg-content1 border-b border-divider">
                   <h2 className="text-xl font-bold">转发诊断结果</h2>
                   {currentDiagnosisForward && (
                     <div className="flex items-center gap-2 min-w-0">
@@ -2042,89 +2296,313 @@ export default function ForwardPage() {
                     </div>
                   )}
                 </ModalHeader>
-                <ModalBody>
+                <ModalBody className="bg-content1">
                   {diagnosisLoading ? (
                     <div className="flex items-center justify-center py-16">
                       <div className="flex items-center gap-3">
                         <Spinner size="sm" />
-                        <span className="text-default-600">正在诊断转发连接...</span>
+                        <span className="text-default-600">正在诊断...</span>
                       </div>
                     </div>
                   ) : diagnosisResult ? (
                     <div className="space-y-4">
-                      {diagnosisResult.results.map((result, index) => {
-                        const quality = getQualityDisplay(result.averageTime, result.packetLoss);
-                        
-                        return (
-                          <Card key={index} className={`shadow-sm border ${result.success ? 'border-success' : 'border-danger'}`}>
-                            <CardHeader className="pb-2">
-                              <div className="flex items-center justify-between w-full">
-                                <div>
-                                  <h3 className="text-lg font-semibold text-foreground">{result.description}</h3>
-                                  <div className="flex items-center gap-2 mt-1">
-                                    <span className="text-small text-default-500">节点: {result.nodeName}</span>
+                      {/* 统计摘要 */}
+                      <div className="grid grid-cols-3 gap-3">
+                        <div className="text-center p-3 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
+                          <div className="text-2xl font-bold text-foreground">{diagnosisResult.results.length}</div>
+                          <div className="text-xs text-default-500 mt-1">总测试数</div>
+                        </div>
+                        <div className="text-center p-3 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
+                          <div className="text-2xl font-bold text-success-600 dark:text-success-400">
+                            {diagnosisResult.results.filter(r => r.success).length}
+                          </div>
+                          <div className="text-xs text-success-600 dark:text-success-400/80 mt-1">成功</div>
+                        </div>
+                        <div className="text-center p-3 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
+                          <div className="text-2xl font-bold text-danger-600 dark:text-danger-400">
+                            {diagnosisResult.results.filter(r => !r.success).length}
+                          </div>
+                          <div className="text-xs text-danger-600 dark:text-danger-400/80 mt-1">失败</div>
+                        </div>
+                      </div>
+
+                      {/* 桌面端表格展示 */}
+                      <div className="hidden md:block space-y-3">
+                        {(() => {
+                          // 使用后端返回的 chainType 和 inx 字段进行分组
+                          const groupedResults = {
+                            entry: diagnosisResult.results.filter(r => r.fromChainType === 1),
+                            chains: {} as Record<number, typeof diagnosisResult.results>,
+                            exit: diagnosisResult.results.filter(r => r.fromChainType === 3)
+                          };
+                          
+                          // 按 inx 分组链路测试
+                          diagnosisResult.results.forEach(r => {
+                            if (r.fromChainType === 2 && r.fromInx != null) {
+                              if (!groupedResults.chains[r.fromInx]) {
+                                groupedResults.chains[r.fromInx] = [];
+                              }
+                              groupedResults.chains[r.fromInx].push(r);
+                            }
+                          });
+
+                          const renderTableSection = (title: string, results: typeof diagnosisResult.results) => {
+                            if (results.length === 0) return null;
+                            
+                            return (
+                              <div key={title} className="border border-divider rounded-lg overflow-hidden bg-white dark:bg-gray-800">
+                                <div className="bg-primary/10 dark:bg-primary/20 px-3 py-2 border-b border-divider">
+                                  <h3 className="text-sm font-semibold text-primary">{title}</h3>
+                                </div>
+                                <table className="w-full text-sm">
+                                  <thead className="bg-default-100 dark:bg-gray-700">
+                                    <tr>
+                                      <th className="px-3 py-2 text-left font-semibold text-xs">路径</th>
+                                      <th className="px-3 py-2 text-center font-semibold text-xs w-20">状态</th>
+                                      <th className="px-3 py-2 text-center font-semibold text-xs w-24">延迟(ms)</th>
+                                      <th className="px-3 py-2 text-center font-semibold text-xs w-24">丢包率</th>
+                                      <th className="px-3 py-2 text-center font-semibold text-xs w-20">质量</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-divider bg-white dark:bg-gray-800">
+                                    {results.map((result, index) => {
+                              const quality = getQualityDisplay(result.averageTime, result.packetLoss);
+                              
+                              return (
+                                <tr key={index} className={`hover:bg-default-50 dark:hover:bg-gray-700/50 ${
+                                  result.success ? 'bg-white dark:bg-gray-800' : 'bg-danger-50 dark:bg-danger-900/30'
+                                }`}>
+                                  <td className="px-3 py-2">
+                                    <div className="flex items-center gap-2">
+                                      <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs ${
+                                        result.success 
+                                          ? 'bg-success text-white' 
+                                          : 'bg-danger text-white'
+                                      }`}>
+                                        {result.success ? '✓' : '✗'}
+                                      </span>
+                                      <div className="flex-1 min-w-0">
+                                        <div className="font-medium text-foreground truncate">{result.description}</div>
+                                        <div className="text-xs text-default-500 truncate">
+                                          {result.targetIp}:{result.targetPort}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2 text-center">
                                     <Chip 
                                       color={result.success ? 'success' : 'danger'} 
-                                      variant="flat" 
+                                      variant="flat"
                                       size="sm"
+                                      className="min-w-[50px]"
                                     >
-                                      {result.success ? '连接成功' : '连接失败'}
+                                      {result.success ? '成功' : '失败'}
                                     </Chip>
-                                  </div>
-                                </div>
+                                  </td>
+                                  <td className="px-3 py-2 text-center">
+                                    {result.success ? (
+                                      <span className="font-semibold text-primary">
+                                        {result.averageTime?.toFixed(0)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-default-400">-</span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2 text-center">
+                                    {result.success ? (
+                                      <span className={`font-semibold ${
+                                        (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
+                                      }`}>
+                                        {result.packetLoss?.toFixed(1)}%
+                                      </span>
+                                    ) : (
+                                      <span className="text-default-400">-</span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2 text-center">
+                                    {result.success && quality ? (
+                                      <Chip 
+                                        color={quality.color as any} 
+                                        variant="flat" 
+                                        size="sm"
+                                        className="text-xs"
+                                      >
+                                        {quality.text}
+                                      </Chip>
+                                    ) : (
+                                      <span className="text-default-400">-</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                                    })}
+                                  </tbody>
+                                </table>
                               </div>
-                            </CardHeader>
+                            );
+                          };
+
+                          return (
+                            <>
+                              {/* 入口测试 */}
+                              {renderTableSection('🚪 入口测试', groupedResults.entry)}
+                              
+                              {/* 链路测试（按跳数排序） */}
+                              {Object.keys(groupedResults.chains)
+                                .map(Number)
+                                .sort((a, b) => a - b)
+                                .map(hop => renderTableSection(`🔗 转发链 - 第${hop}跳`, groupedResults.chains[hop]))}
+                              
+                              {/* 出口测试 */}
+                              {renderTableSection('🚀 出口测试', groupedResults.exit)}
+                            </>
+                          );
+                        })()}
+                      </div>
+
+                      {/* 移动端卡片展示 */}
+                      <div className="md:hidden space-y-3">
+                        {(() => {
+                          // 使用后端返回的 chainType 和 inx 字段进行分组
+                          const groupedResults = {
+                            entry: diagnosisResult.results.filter(r => r.fromChainType === 1),
+                            chains: {} as Record<number, typeof diagnosisResult.results>,
+                            exit: diagnosisResult.results.filter(r => r.fromChainType === 3)
+                          };
+                          
+                          // 按 inx 分组链路测试
+                          diagnosisResult.results.forEach(r => {
+                            if (r.fromChainType === 2 && r.fromInx != null) {
+                              if (!groupedResults.chains[r.fromInx]) {
+                                groupedResults.chains[r.fromInx] = [];
+                              }
+                              groupedResults.chains[r.fromInx].push(r);
+                            }
+                          });
+
+                          const renderCardSection = (title: string, results: typeof diagnosisResult.results) => {
+                            if (results.length === 0) return null;
                             
-                            <CardBody className="pt-0">
-                              {result.success ? (
-                                <div className="space-y-3">
-                                  <div className="grid grid-cols-3 gap-4">
-                                    <div className="text-center">
-                                      <div className="text-2xl font-bold text-primary">{result.averageTime?.toFixed(0)}</div>
-                                      <div className="text-small text-default-500">平均延迟(ms)</div>
-                                    </div>
-                                    <div className="text-center">
-                                      <div className="text-2xl font-bold text-warning">{result.packetLoss?.toFixed(1)}</div>
-                                      <div className="text-small text-default-500">丢包率(%)</div>
-                                    </div>
-                                    <div className="text-center">
-                                      {quality && (
-                                        <>
-                                          <Chip color={quality.color as any} variant="flat" size="lg">
-                                            {quality.text}
-                                          </Chip>
-                                          <div className="text-small text-default-500 mt-1">连接质量</div>
-                                        </>
+                            return (
+                              <div key={title} className="space-y-2">
+                                <div className="px-2 py-1.5 bg-primary/10 dark:bg-primary/20 rounded-lg border border-primary/30">
+                                  <h3 className="text-sm font-semibold text-primary">{title}</h3>
+                                </div>
+                                {results.map((result, index) => {
+                                  const quality = getQualityDisplay(result.averageTime, result.packetLoss);
+                                  
+                                  return (
+                                    <div key={index} className={`border rounded-lg p-3 ${
+                                      result.success 
+                                        ? 'border-divider bg-white dark:bg-gray-800' 
+                                        : 'border-danger-200 dark:border-danger-300/30 bg-danger-50 dark:bg-danger-900/30'
+                                    }`}>
+                                      <div className="flex items-start gap-2 mb-2">
+                                        <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
+                                          result.success ? 'bg-success text-white' : 'bg-danger text-white'
+                                        }`}>
+                                          {result.success ? '✓' : '✗'}
+                                        </span>
+                                        <div className="flex-1 min-w-0">
+                                          <div className="font-semibold text-sm text-foreground break-words">
+                                            {result.description}
+                                          </div>
+                                          <div className="text-xs text-default-500 mt-0.5 break-all">
+                                            {result.targetIp}:{result.targetPort}
+                                          </div>
+                                        </div>
+                                        <Chip 
+                                          color={result.success ? 'success' : 'danger'} 
+                                          variant="flat"
+                                          size="sm"
+                                          className="flex-shrink-0"
+                                        >
+                                          {result.success ? '成功' : '失败'}
+                                        </Chip>
+                                      </div>
+                                      
+                                      {result.success ? (
+                                        <div className="grid grid-cols-3 gap-2 mt-2 pt-2 border-t border-divider">
+                                          <div className="text-center">
+                                            <div className="text-lg font-bold text-primary">
+                                              {result.averageTime?.toFixed(0)}
+                                            </div>
+                                            <div className="text-xs text-default-500">延迟(ms)</div>
+                                          </div>
+                                          <div className="text-center">
+                                            <div className={`text-lg font-bold ${
+                                              (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
+                                            }`}>
+                                              {result.packetLoss?.toFixed(1)}%
+                                            </div>
+                                            <div className="text-xs text-default-500">丢包率</div>
+                                          </div>
+                                          <div className="text-center">
+                                            {quality && (
+                                              <>
+                                                <Chip 
+                                                  color={quality.color as any} 
+                                                  variant="flat" 
+                                                  size="sm"
+                                                  className="text-xs"
+                                                >
+                                                  {quality.text}
+                                                </Chip>
+                                                <div className="text-xs text-default-500 mt-0.5">质量</div>
+                                              </>
+                                            )}
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <div className="mt-2 pt-2 border-t border-divider">
+                                          <div className="text-xs text-danger">
+                                            {result.message || '连接失败'}
+                                          </div>
+                                        </div>
                                       )}
                                     </div>
-                                  </div>
-                                  <div className="text-small text-default-500 flex items-center gap-1">
-                                    <span className="flex-shrink-0">目标地址:</span>
-                                    <code className="font-mono truncate min-w-0" title={`${result.targetIp}${result.targetPort ? ':' + result.targetPort : ''}`}>
-                                      {result.targetIp}{result.targetPort ? ':' + result.targetPort : ''}
-                                    </code>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="space-y-2">
-                                  <div className="text-small text-default-500 flex items-center gap-1">
-                                    <span className="flex-shrink-0">目标地址:</span>
-                                    <code className="font-mono truncate min-w-0" title={`${result.targetIp}${result.targetPort ? ':' + result.targetPort : ''}`}>
-                                      {result.targetIp}{result.targetPort ? ':' + result.targetPort : ''}
-                                    </code>
-                                  </div>
-                                  <Alert
-                                    color="danger"
-                                    variant="flat"
-                                    title="错误详情"
-                                    description={result.message}
-                                  />
-                                </div>
-                              )}
-                            </CardBody>
-                          </Card>
-                        );
-                      })}
+                                  );
+                                })}
+                              </div>
+                            );
+                          };
+
+                          return (
+                            <>
+                              {/* 入口测试 */}
+                              {renderCardSection('🚪 入口测试', groupedResults.entry)}
+                              
+                              {/* 链路测试（按跳数排序） */}
+                              {Object.keys(groupedResults.chains)
+                                .map(Number)
+                                .sort((a, b) => a - b)
+                                .map(hop => renderCardSection(`🔗 转发链 - 第${hop}跳`, groupedResults.chains[hop]))}
+                              
+                              {/* 出口测试 */}
+                              {renderCardSection('🚀 出口测试', groupedResults.exit)}
+                            </>
+                          );
+                        })()}
+                      </div>
+
+                      {/* 失败详情（仅桌面端显示，移动端已在卡片中显示） */}
+                      {diagnosisResult.results.some(r => !r.success) && (
+                        <div className="space-y-2 hidden md:block">
+                          <h4 className="text-sm font-semibold text-danger">失败详情</h4>
+                          <div className="space-y-2">
+                            {diagnosisResult.results.filter(r => !r.success).map((result, index) => (
+                              <Alert
+                                key={index}
+                                color="danger"
+                                variant="flat"
+                                title={result.description}
+                                description={result.message || '连接失败'}
+                                className="text-xs"
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="text-center py-16">
@@ -2137,7 +2615,7 @@ export default function ForwardPage() {
                     </div>
                   )}
                 </ModalBody>
-                <ModalFooter>
+                <ModalFooter className="bg-content1 border-t border-divider">
                   <Button variant="light" onPress={onClose}>
                     关闭
                   </Button>
